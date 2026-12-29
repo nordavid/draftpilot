@@ -12,7 +12,7 @@
 //! All methods run through `&mut self` in a single task -> LCU writes are serialized
 //! automatically (no double lock, no hover race).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -27,7 +27,10 @@ use crate::model::{
 use crate::state::Shared;
 
 const PICKABLE_PATH: &str = "/lol-champ-select/v1/pickable-champion-ids";
-/// Riot's recommended positions per champion (basis for "Random": no Janna jungle).
+/// Champion grid; only used for the user's favorites per role (part of the client's tabs).
+const GRID_PATH: &str = "/lol-champ-select/v1/all-grid-champions";
+/// Riot's recommended positions per champion: broader than the client's role tabs, so
+/// "Random" only falls back to them.
 const POSITIONS_PATH: &str = "/lol-perks/v1/recommended-champion-positions";
 const ACTIONS_PATH: &str = "/lol-champ-select/v1/session/actions";
 /// Draft declare phase: the pick intent may be hovered, but nothing locked or banned.
@@ -259,8 +262,9 @@ struct Track {
     last_error: Option<String>,
     /// Champions the client refused when hovering -> use the next candidate.
     rejected: HashSet<i64>,
-    /// Rolled champion for the random entry (stays stable while it remains available).
-    random: Option<i64>,
+    /// Rolled champion for the random entry and the role it was rolled for (stays stable
+    /// while it remains available and the role doesn't change).
+    random: Option<(Role, i64)>,
     logged_no_random: bool,
 }
 
@@ -306,12 +310,15 @@ impl Track {
 // --- Engine -------------------------------------------------------------------
 
 pub type NameFn = Arc<dyn Fn(i64) -> String + Send + Sync>;
+/// Champions in the client's tab of a role (None = no data).
+pub type RoleListFn = Arc<dyn Fn(Role) -> Option<BTreeSet<i64>> + Send + Sync>;
 
 pub struct Engine<L: LcuApi> {
     lcu: L,
     shared: Arc<Shared>,
     log: Logger,
     name_of: NameFn,
+    role_list: RoleListFn,
     active: bool,
     session: Option<Session>,
     /// Arrival time (epoch ms) of the session -> basis for the running timer.
@@ -323,15 +330,18 @@ pub struct Engine<L: LcuApi> {
     announced_passive: bool,
     /// Recommended positions per champion ID (loaded from the LCU once per champ select).
     positions: Option<HashMap<i64, Vec<String>>>,
+    /// Favorites as (tab, champion ID), loaded from the LCU once per champ select.
+    favorites: Option<Vec<(String, i64)>>,
 }
 
 impl<L: LcuApi> Engine<L> {
-    pub fn new(lcu: L, shared: Arc<Shared>, log: Logger, name_of: NameFn) -> Engine<L> {
+    pub fn new(lcu: L, shared: Arc<Shared>, log: Logger, name_of: NameFn, role_list: RoleListFn) -> Engine<L> {
         Engine {
             lcu,
             shared,
             log,
             name_of,
+            role_list,
             active: false,
             session: None,
             session_at: 0,
@@ -341,6 +351,7 @@ impl<L: LcuApi> Engine<L> {
             ban: Track::new(Kind::Ban),
             announced_passive: false,
             positions: None,
+            favorites: None,
         }
     }
 
@@ -644,6 +655,27 @@ impl<L: LcuApi> Engine<L> {
         self.maybe_lock(t).await;
     }
 
+    /// The role's tab as the client shows it: Riot's list plus the user's favorites.
+    async fn tab_champions(&mut self, role: Role) -> Option<BTreeSet<i64>> {
+        let tab = role.tab()?;
+        let mut ids = (self.role_list)(role)?;
+        if self.favorites.is_none() {
+            if let Some((200, Value::Array(grid))) = self.lcu.get_json(GRID_PATH).await {
+                let mut favorites = Vec::new();
+                for champion in &grid {
+                    let Some(id) = champion.get("id").and_then(Value::as_i64) else { continue };
+                    let tabs = champion.get("positionsFavorited").and_then(Value::as_array);
+                    for name in tabs.into_iter().flatten().filter_map(Value::as_str) {
+                        favorites.push((name.to_ascii_uppercase(), id));
+                    }
+                }
+                self.favorites = Some(favorites);
+            }
+        }
+        ids.extend(self.favorites.iter().flatten().filter(|(name, _)| name == tab).map(|(_, id)| *id));
+        Some(ids)
+    }
+
     /// Recommended positions from the LCU (cached per champ select; None on error).
     async fn positions(&mut self) -> Option<&HashMap<i64, Vec<String>>> {
         if self.positions.is_none() {
@@ -663,8 +695,10 @@ impl<L: LcuApi> Engine<L> {
         self.positions.as_ref()
     }
 
-    /// Resolve the random entry: keep the previous roll while it stays available, otherwise
-    /// roll again among owned champions that Riot recommends for this role.
+    /// Resolve the random entry: keep the previous roll while it stays available and our role
+    /// is the same (roles can be swapped in champ select), otherwise roll again among owned
+    /// champions in the client's tab of this role. No tab data or nothing left in it: Riot's
+    /// broader recommended positions.
     async fn random_pick(
         &mut self,
         t: &mut Track,
@@ -672,22 +706,28 @@ impl<L: LcuApi> Engine<L> {
         pickable: &HashSet<i64>,
         ok: &(dyn Fn(i64) -> bool + Sync),
     ) -> Option<i64> {
-        if let Some(id) = t.random.filter(|id| ok(*id)) {
+        if let Some((_, id)) = t.random.filter(|(rolled_for, id)| *rolled_for == role && ok(*id)) {
             return Some(id);
         }
         let position = role.lcu_position()?;
-        let Some(positions) = self.positions().await else {
-            if !t.logged_no_random {
-                self.log.warn("Random pick: champion positions unavailable - skipping.");
-                t.logged_no_random = true;
-            }
-            return None;
-        };
-        let mut pool: Vec<i64> = pickable
-            .iter()
-            .copied()
-            .filter(|id| ok(*id) && positions.get(id).is_some_and(|p| p.iter().any(|p| p == position)))
-            .collect();
+        let tab = self.tab_champions(role).await.unwrap_or_default();
+        let mut pool: Vec<i64> = tab.into_iter().filter(|id| ok(*id)).collect();
+        let mut source = "role tab";
+        if pool.is_empty() {
+            let Some(positions) = self.positions().await else {
+                if !t.logged_no_random {
+                    self.log.warn("Random pick: champion positions unavailable - skipping.");
+                    t.logged_no_random = true;
+                }
+                return None;
+            };
+            pool = pickable
+                .iter()
+                .copied()
+                .filter(|id| ok(*id) && positions.get(id).is_some_and(|p| p.iter().any(|p| p == position)))
+                .collect();
+            source = "broad list";
+        }
         if pool.is_empty() {
             if !t.logged_no_random {
                 self.log.warn(format!("Random pick: no owned champion fits {}.", role.key()));
@@ -697,9 +737,9 @@ impl<L: LcuApi> Engine<L> {
         }
         pool.sort_unstable();
         let id = pool[(random_u64() % pool.len() as u64) as usize];
-        t.random = Some(id);
+        t.random = Some((role, id));
         t.logged_no_random = false;
-        self.log.info(format!("Random pick: {} (out of {}).", self.label(id), pool.len()));
+        self.log.info(format!("Random pick: {} (out of {}, {source}).", self.label(id), pool.len()));
         Some(id)
     }
 
@@ -868,6 +908,7 @@ impl<L: LcuApi> Engine<L> {
         self.ban = Track::new(Kind::Ban);
         self.announced_passive = false;
         self.positions = None;
+        self.favorites = None;
         self.publish();
     }
 }
@@ -909,6 +950,8 @@ mod tests {
         refuse: Arc<Mutex<Vec<i64>>>,
         /// Response of recommended-champion-positions.
         positions: Arc<Mutex<Value>>,
+        /// Response of all-grid-champions.
+        grid: Arc<Mutex<Value>>,
     }
 
     impl LcuApi for FakeLcu {
@@ -921,6 +964,9 @@ mod tests {
             }
             if path.ends_with("recommended-champion-positions") {
                 return Some((200, self.positions.lock().unwrap().clone()));
+            }
+            if path.ends_with("all-grid-champions") {
+                return Some((200, self.grid.lock().unwrap().clone()));
             }
             Some((404, Value::Null))
         }
@@ -967,6 +1013,8 @@ mod tests {
         fake: FakeLcu,
         shared: Arc<Shared>,
         engine: Engine<FakeLcu>,
+        /// The client's role tabs; empty = no data (fallback).
+        tabs: Arc<Mutex<HashMap<&'static str, BTreeSet<i64>>>>,
     }
 
     impl Harness {
@@ -986,9 +1034,21 @@ mod tests {
                     "99": { "recommendedPositions": ["MIDDLE", "UTILITY"] },
                     "40": { "recommendedPositions": ["UTILITY"] }
                 }))),
+                grid: Arc::new(Mutex::new(json!([]))),
             };
-            let engine = Engine::new(fake.clone(), shared.clone(), Logger::new(&hub, "test"), Arc::new(|id| id.to_string()));
-            Harness { fake, shared, engine }
+            let tabs: Arc<Mutex<HashMap<&'static str, BTreeSet<i64>>>> = Arc::default();
+            let role_list = {
+                let tabs = tabs.clone();
+                Arc::new(move |role: Role| tabs.lock().unwrap().get(role.key()).cloned())
+            };
+            let engine = Engine::new(
+                fake.clone(),
+                shared.clone(),
+                Logger::new(&hub, "test"),
+                Arc::new(|id| id.to_string()),
+                role_list,
+            );
+            Harness { fake, shared, engine, tabs }
         }
 
         fn edit(&self, f: impl FnOnce(&mut Session)) {
@@ -1265,6 +1325,65 @@ mod tests {
         h.edit(|s| s.bans.their_team_bans = vec![first]);
         h.emit().await;
         assert_eq!(h.own("pick").champion_id, other);
+    }
+
+    /// Random re-rolls for the new role after a role swap, even if the old roll is still free.
+    #[tokio::test]
+    async fn random_pick_rerolls_on_role_swap() {
+        let mut h = Harness::new(draft_session());
+        *h.fake.pickable.lock().unwrap() = vec![AHRI, JANNA];
+        let prefs = RolePrefs { picks: vec![RANDOM_PICK], bans: vec![], ..Default::default() };
+        h.shared.store().roles.middle = prefs.clone();
+        h.shared.store().roles.utility = prefs;
+        h.emit().await;
+        assert_eq!(h.own("pick").champion_id, AHRI);
+
+        h.edit(|s| {
+            s.my_team[2].assigned_position = "utility".into();
+            s.my_team[4].assigned_position = "middle".into();
+        });
+        h.emit().await;
+        assert_eq!(h.own("pick").champion_id, JANNA);
+    }
+
+    fn random_support(tab: &[i64], pickable: &[i64]) -> Harness {
+        let mut session = draft_session();
+        session.my_team[2].assigned_position = "utility".into();
+        let h = Harness::new(session);
+        *h.fake.pickable.lock().unwrap() = pickable.to_vec();
+        h.tabs.lock().unwrap().insert("utility", tab.iter().copied().collect());
+        h.shared.store().roles.utility = RolePrefs { picks: vec![RANDOM_PICK], bans: vec![], ..Default::default() };
+        h
+    }
+
+    /// Random: the client's role tab wins over Riot's broader list (Lux is only in the latter).
+    #[tokio::test]
+    async fn random_pick_prefers_the_role_tab() {
+        for _ in 0..20 {
+            let mut h = random_support(&[JANNA], &[JANNA, LUX]);
+            h.emit().await;
+            assert_eq!(h.own("pick").champion_id, JANNA);
+        }
+    }
+
+    /// Random: favorites of this role count as part of its tab, those of other roles don't.
+    #[tokio::test]
+    async fn random_pick_includes_favorites_of_the_role() {
+        let mut h = random_support(&[JANNA], &[YASUO, ZED]);
+        *h.fake.grid.lock().unwrap() = json!([
+            { "id": YASUO, "positionsFavorited": ["middle", "support"] },
+            { "id": ZED, "positionsFavorited": ["middle"] }
+        ]);
+        h.emit().await;
+        assert_eq!(h.own("pick").champion_id, YASUO);
+    }
+
+    /// Random: nothing left in the role tab -> Riot's broader list.
+    #[tokio::test]
+    async fn random_pick_falls_back_to_the_broad_list() {
+        let mut h = random_support(&[JANNA], &[LUX, AHRI]);
+        h.emit().await;
+        assert_eq!(h.own("pick").champion_id, LUX);
     }
 
     /// No Janna jungle: if no owned champion fits the role, nothing happens.

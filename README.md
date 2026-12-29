@@ -9,8 +9,8 @@ an optional language.
 - **Accept matches:** accepts the ready check automatically.
 - **Picks per role:** first choice + fallbacks for Top, Jungle, Mid, Bot and Support. If a
   champion is banned, already taken, not owned or wanted by a teammate, the next one steps
-  in. "Random" rolls an owned champion that Riot recommends for the role. Without an
-  assigned role (Arena, custom games) picks and bans stay manual.
+  in. "Random" rolls an owned champion from the role's tab in the client's champ select.
+  Without an assigned role (Arena, custom games) picks and bans stay manual.
 - **Bans per role:** also with fallbacks. Draftpilot never bans what a teammate (or you)
   want to play, and skips what a teammate is already hovering to ban.
 - **Your pick wins:** if you choose a different champion yourself, Draftpilot stays out of
@@ -60,4 +60,5 @@ npm run upload
 
 Settings and lists are stored in `%APPDATA%\Draftpilot\config.json`. The champion list comes
 from Riot's Data Dragon, is synced with the current patch on every start and cached per
-language next to it.
+language next to it. The role lists for "Random" come from
+[CommunityDragon](https://communitydragon.org) and are synced and cached the same way.

@@ -16,6 +16,7 @@ use crate::lcu::{self, LcuEvent, LcuHandle, CHAMP_SELECT_SESSION_URI, GAMEFLOW_P
 use crate::log::{LogHub, Logger};
 use crate::model::{ChampionCatalog, LcuStatus, LogEntry, Role, UiState, RANDOM_PICK};
 use crate::queue::{self, QueueError, QueueOutcome};
+use crate::role_champions::RoleChampions;
 use crate::settings;
 use crate::state::Shared;
 
@@ -360,16 +361,21 @@ pub fn run() {
                 ))
             };
 
+            let role_champions =
+                Arc::new(RoleChampions::new(data_dir.clone(), Logger::new(&hub, "champions")));
+
             let lcu_handle = LcuHandle::default();
             let (engine_tx, engine_rx) = unbounded_channel();
             let (event_tx, event_rx) = unbounded_channel();
             let engine = {
                 let champions = champions.clone();
+                let role_champions = role_champions.clone();
                 Engine::new(
                     LiveLcu(lcu_handle.clone()),
                     shared.clone(),
                     Logger::new(&hub, "champselect"),
                     Arc::new(move |id| champions.name(id)),
+                    Arc::new(move |role| role_champions.get(role)),
                 )
             };
 
@@ -390,6 +396,7 @@ pub fn run() {
                 let champions = champions.clone();
                 spawn(async move { champions.refresh().await });
             }
+            spawn(async move { role_champions.refresh().await });
             // Dev builds don't check for updates.
             if !cfg!(debug_assertions) {
                 spawn(check_update(handle.clone(), shared.clone(), Logger::new(&hub, "update")));

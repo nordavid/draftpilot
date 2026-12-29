@@ -54,6 +54,14 @@ impl Role {
         }
     }
 
+    /// Name of the role's tab in the client's champion grid; None = no role.
+    pub fn tab(self) -> Option<&'static str> {
+        match self {
+            Role::Utility => Some("SUPPORT"),
+            _ => self.lcu_position(),
+        }
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Role::Top => "top",

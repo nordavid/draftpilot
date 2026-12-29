@@ -8,6 +8,7 @@ mod lcu;
 mod log;
 mod model;
 mod queue;
+mod role_champions;
 mod settings;
 mod state;
 

@@ -32,6 +32,10 @@ the German UI translation in `src/i18n.ts`. Chat with the user may be German.
 - Champion data: Riot **Data Dragon** (en_US/de_DE per UI language), synced with the
   current patch on every start, cached per language; offline fallback: LCU
   `champion-summary.json` (no icons).
+- Role tabs (for "Random"): the client's own play rates per role from the script
+  `rcp-fe-lol-champion-statistics.js`, not exposed by the LCU. Loaded from
+  **CommunityDragon** (deliberately not from the user's League folder) on every start, cached
+  in `role-champions.json`.
 - Role icons: original paths from `rcp-fe-lol-static-assets` (CommunityDragon) inlined in
   `src/components/RoleIcon.tsx` (five lanes only; the old "Blind" tab is gone since 2.3.0).
 - **Never add GitHub Actions** (they burn the user's Claude quota).
@@ -81,6 +85,7 @@ src-tauri/src/
   engine.rs      pick/ban automation (core) + tests against a fake LCU
   queue.rs       "Find match" (Solo/Duo lobby + roles + search) + tests against a fake lobby
   champions.rs   champion catalog (Data Dragon / LCU)
+  role_champions.rs  champions per role tab for "Random" (CommunityDragon)
   settings.rs    validation + config.json
   state.rs       single source of truth (store + Notify for GUI/saving)
   model.rs       data model = JSON contract with the frontend (camelCase)
@@ -108,10 +113,13 @@ src/shared/index.ts  TS mirror of model.rs
   champion goes into `Track.rejected` and the next one is used. `pickable-champion-ids`
   stays (ownership), but an **empty** list counts as "unknown" -> check again later.
 - **Random** (`RANDOM_PICK = -1` in the pick list, UI: dice): an owned (`pickable`) champion
-  that Riot recommends for the role (LCU `/lol-perks/v1/recommended-champion-positions`,
-  cached per champ select), not gone, not claimed by teammates, not on our own ban list.
-  The roll stays stable (`Track.random`) and only re-rolls when it becomes unavailable. No
-  position data -> no random pick (no Janna jungle).
+  from the role's **champ select tab** (`role_champions.rs`) plus the user's favorites for
+  that tab (LCU `all-grid-champions`, `positionsFavorited`), all equally likely. No tab data
+  or nothing left in it -> Riot's much broader LCU list
+  `/lol-perks/v1/recommended-champion-positions` (cached per champ select). Always:
+  not gone, not claimed by teammates, not on our own ban list. The roll stays stable
+  (`Track.random`) and only re-rolls when it becomes unavailable or our role changes (swap).
+  No data at all -> no random pick (no Janna jungle).
 - **Re-evaluate ~1×/s even without events** (events are irregular, in a solo custom game
   absent). That's why the timer runs from the event's arrival (`session_at`), never from
   the evaluation.
