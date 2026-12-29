@@ -27,8 +27,6 @@ use crate::model::{
 use crate::state::Shared;
 
 const PICKABLE_PATH: &str = "/lol-champ-select/v1/pickable-champion-ids";
-/// Champion grid; only used for the user's favorites per role (part of the client's tabs).
-const GRID_PATH: &str = "/lol-champ-select/v1/all-grid-champions";
 /// Riot's recommended positions per champion: broader than the client's role tabs, so
 /// "Random" only falls back to them.
 const POSITIONS_PATH: &str = "/lol-perks/v1/recommended-champion-positions";
@@ -330,8 +328,6 @@ pub struct Engine<L: LcuApi> {
     announced_passive: bool,
     /// Recommended positions per champion ID (loaded from the LCU once per champ select).
     positions: Option<HashMap<i64, Vec<String>>>,
-    /// Favorites as (tab, champion ID), loaded from the LCU once per champ select.
-    favorites: Option<Vec<(String, i64)>>,
 }
 
 impl<L: LcuApi> Engine<L> {
@@ -351,7 +347,6 @@ impl<L: LcuApi> Engine<L> {
             ban: Track::new(Kind::Ban),
             announced_passive: false,
             positions: None,
-            favorites: None,
         }
     }
 
@@ -655,27 +650,6 @@ impl<L: LcuApi> Engine<L> {
         self.maybe_lock(t).await;
     }
 
-    /// The role's tab as the client shows it: Riot's list plus the user's favorites.
-    async fn tab_champions(&mut self, role: Role) -> Option<BTreeSet<i64>> {
-        let tab = role.tab()?;
-        let mut ids = (self.role_list)(role)?;
-        if self.favorites.is_none() {
-            if let Some((200, Value::Array(grid))) = self.lcu.get_json(GRID_PATH).await {
-                let mut favorites = Vec::new();
-                for champion in &grid {
-                    let Some(id) = champion.get("id").and_then(Value::as_i64) else { continue };
-                    let tabs = champion.get("positionsFavorited").and_then(Value::as_array);
-                    for name in tabs.into_iter().flatten().filter_map(Value::as_str) {
-                        favorites.push((name.to_ascii_uppercase(), id));
-                    }
-                }
-                self.favorites = Some(favorites);
-            }
-        }
-        ids.extend(self.favorites.iter().flatten().filter(|(name, _)| name == tab).map(|(_, id)| *id));
-        Some(ids)
-    }
-
     /// Recommended positions from the LCU (cached per champ select; None on error).
     async fn positions(&mut self) -> Option<&HashMap<i64, Vec<String>>> {
         if self.positions.is_none() {
@@ -710,7 +684,7 @@ impl<L: LcuApi> Engine<L> {
             return Some(id);
         }
         let position = role.lcu_position()?;
-        let tab = self.tab_champions(role).await.unwrap_or_default();
+        let tab = (self.role_list)(role).unwrap_or_default();
         let mut pool: Vec<i64> = tab.into_iter().filter(|id| ok(*id)).collect();
         let mut source = "role tab";
         if pool.is_empty() {
@@ -908,7 +882,6 @@ impl<L: LcuApi> Engine<L> {
         self.ban = Track::new(Kind::Ban);
         self.announced_passive = false;
         self.positions = None;
-        self.favorites = None;
         self.publish();
     }
 }
@@ -950,8 +923,6 @@ mod tests {
         refuse: Arc<Mutex<Vec<i64>>>,
         /// Response of recommended-champion-positions.
         positions: Arc<Mutex<Value>>,
-        /// Response of all-grid-champions.
-        grid: Arc<Mutex<Value>>,
     }
 
     impl LcuApi for FakeLcu {
@@ -964,9 +935,6 @@ mod tests {
             }
             if path.ends_with("recommended-champion-positions") {
                 return Some((200, self.positions.lock().unwrap().clone()));
-            }
-            if path.ends_with("all-grid-champions") {
-                return Some((200, self.grid.lock().unwrap().clone()));
             }
             Some((404, Value::Null))
         }
@@ -1034,7 +1002,6 @@ mod tests {
                     "99": { "recommendedPositions": ["MIDDLE", "UTILITY"] },
                     "40": { "recommendedPositions": ["UTILITY"] }
                 }))),
-                grid: Arc::new(Mutex::new(json!([]))),
             };
             let tabs: Arc<Mutex<HashMap<&'static str, BTreeSet<i64>>>> = Arc::default();
             let role_list = {
@@ -1364,18 +1331,6 @@ mod tests {
             h.emit().await;
             assert_eq!(h.own("pick").champion_id, JANNA);
         }
-    }
-
-    /// Random: favorites of this role count as part of its tab, those of other roles don't.
-    #[tokio::test]
-    async fn random_pick_includes_favorites_of_the_role() {
-        let mut h = random_support(&[JANNA], &[YASUO, ZED]);
-        *h.fake.grid.lock().unwrap() = json!([
-            { "id": YASUO, "positionsFavorited": ["middle", "support"] },
-            { "id": ZED, "positionsFavorited": ["middle"] }
-        ]);
-        h.emit().await;
-        assert_eq!(h.own("pick").champion_id, YASUO);
     }
 
     /// Random: nothing left in the role tab -> Riot's broader list.

@@ -113,9 +113,10 @@ src/shared/index.ts  TS mirror of model.rs
   champion goes into `Track.rejected` and the next one is used. `pickable-champion-ids`
   stays (ownership), but an **empty** list counts as "unknown" -> check again later.
 - **Random** (`RANDOM_PICK = -1` in the pick list, UI: dice): an owned (`pickable`) champion
-  from the role's **champ select tab** (`role_champions.rs`) plus the user's favorites for
-  that tab (LCU `all-grid-champions`, `positionsFavorited`), all equally likely. No tab data
-  or nothing left in it -> Riot's much broader LCU list
+  from the role's **champ select tab** (`role_champions.rs`), all equally likely. The user's
+  client favorites are deliberately **not** included (maybe later as an opt-in toggle; source
+  would be LCU `/lol-settings/v2/account/LCUPreferences/lol-champ-select` -> `favorites`). No
+  tab data or nothing left in it -> Riot's much broader LCU list
   `/lol-perks/v1/recommended-champion-positions` (cached per champ select). Always:
   not gone, not claimed by teammates, not on our own ban list. The roll stays stable
   (`Track.random`) and only re-rolls when it becomes unavailable or our role changes (swap).
